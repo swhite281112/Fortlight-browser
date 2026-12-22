@@ -2,9 +2,10 @@
 import * as THREE from 'three';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
 import { Sky } from 'three/addons/objects/Sky.js';
+import { Water } from 'three/addons/objects/Water.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
-import { G, WORLD, rng, LEVEL_H, CELL, sstep, clamp } from './config.js';
+import { G, WORLD, rng, LEVEL_H, CELL, CONE_H, sstep, clamp } from './config.js';
 
 const V3 = THREE.Vector3;
 const perlin = new ImprovedNoise();
@@ -48,7 +49,7 @@ function analyticHeight(x, z) {
   return h;
 }
 
-let SEG = 0, CW = 1, HEIGHTS = null;
+let SEG = 0, CW = 1, HEIGHTS = null, GRASSW = null;
 export function terrainHeight(x, z) {
   const fx = (x + WORLD.half) / CW, fz = (z + WORLD.half) / CW;
   const i = Math.floor(fx), j = Math.floor(fz);
@@ -80,6 +81,17 @@ function fallbackTex(color) {
   return new THREE.CanvasTexture(c);
 }
 export function ensureTex(t, color) { return prepTex(t || fallbackTex(color)); }
+export function prepNormal(t, repeat = 1) {
+  if (!t) return null;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 8; t.repeat.set(repeat, repeat);
+  return t; // normal maps stay in linear color space
+}
+// Standard (PBR) material with a scanned normal map on High/Ultra, cheap Lambert otherwise.
+export function surfaceMat(key, color, opts = {}) {
+  const map = ensureTex(G.tex[key], color);
+  if (!G.q.pbr) return new THREE.MeshLambertMaterial({ map, color: opts.color ?? 0xffffff });
+  return new THREE.MeshStandardMaterial({ map, normalMap: prepNormal(G.nrm && G.nrm[key]), roughness: 0.85, metalness: 0, ...opts });
+}
 
 // ---------------------------------------------------------------- terrain
 function buildTerrain(scene, q) {
@@ -109,21 +121,42 @@ function buildTerrain(scene, q) {
     let grass = Math.max(0, 1 - rock - sand);
     splat[k * 3] = grass; splat[k * 3 + 1] = rock; splat[k * 3 + 2] = sand;
   }
+  GRASSW = new Float32Array(W * W); for (let k = 0; k < W * W; k++) GRASSW[k] = splat[k * 3];
   geo.setAttribute('splat', new THREE.BufferAttribute(splat, 3));
 
   const T = G.tex;
   const tG = ensureTex(T.grass, '#5d7a3a'), tR = ensureTex(T.rock, '#7a746c'), tS = ensureTex(T.sand, '#c9b48a');
-  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const pbr = q.pbr && G.nrm && G.nrm.grass && G.nrm.rock && G.nrm.sand;
+  let mat;
+  if (pbr) {
+    // world-space uv so the normal-map tangent frame lines up with our splat sampling
+    const uvs = new Float32Array(W * W * 2);
+    for (let k = 0; k < W * W; k++) { uvs[k * 2] = pos[k * 3]; uvs[k * 2 + 1] = pos[k * 3 + 2]; }
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.92, metalness: 0, normalMap: prepNormal(G.nrm.grass) });
+  } else mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const nG = pbr && prepNormal(G.nrm.grass), nR = pbr && prepNormal(G.nrm.rock), nS = pbr && prepNormal(G.nrm.sand);
   mat.onBeforeCompile = (sh) => {
     sh.uniforms.tG = { value: tG }; sh.uniforms.tR = { value: tR }; sh.uniforms.tS = { value: tS };
+    if (pbr) {
+      sh.uniforms.nG = { value: nG }; sh.uniforms.nR = { value: nR }; sh.uniforms.nS = { value: nS };
+      sh.fragmentShader = 'uniform sampler2D nG;\nuniform sampler2D nR;\nuniform sampler2D nS;\n' +
+        sh.fragmentShader.replace('#include <normal_fragment_maps>', `
+          vec3 n1 = texture2D(nG, vTUv * 0.12).xyz * 2.0 - 1.0;
+          vec3 n2 = texture2D(nR, vTUv * 0.07).xyz * 2.0 - 1.0;
+          vec3 n3 = texture2D(nS, vTUv * 0.09).xyz * 2.0 - 1.0;
+          vec3 mapN = normalize(n1 * vSplat.x + n2 * vSplat.y + n3 * vSplat.z + vec3(0.0, 0.0, 0.001));
+          mapN.xy *= normalScale;
+          normal = normalize(tbn * mapN);`);
+    }
     sh.vertexShader = 'attribute vec3 splat;\nvarying vec3 vSplat;\nvarying vec2 vTUv;\n' +
       sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvSplat = splat; vTUv = position.xz;');
     sh.fragmentShader = 'uniform sampler2D tG;\nuniform sampler2D tR;\nuniform sampler2D tS;\nvarying vec3 vSplat;\nvarying vec2 vTUv;\n' +
       sh.fragmentShader.replace('#include <map_fragment>', `
-        vec3 cg = mix(texture2D(tG, vTUv * 0.12).rgb, texture2D(tG, vTUv * 0.023).rgb, 0.5) * vec3(0.95, 1.05, 0.85);
+        vec3 cg = ${grassGreen('mix(texture2D(tG, vTUv * 0.12).rgb, texture2D(tG, vTUv * 0.023).rgb, 0.5)')};
         vec3 cr = mix(texture2D(tR, vTUv * 0.07).rgb, texture2D(tR, vTUv * 0.016).rgb, 0.4);
         vec3 cs = texture2D(tS, vTUv * 0.09).rgb;
-        diffuseColor.rgb *= cg * vSplat.x + cr * vSplat.y + cs * vSplat.z;`);
+${q.bladeGrass ? '        cg *= mix(0.55, 1.0, smoothstep(40.0, 170.0, distance(vTUv, cameraPosition.xz))); // shaded soil under the blade field\n' : ''}        diffuseColor.rgb *= cg * vSplat.x + cr * vSplat.y + cs * vSplat.z;`);
   };
   const mesh = new THREE.Mesh(geo, mat);
   mesh.receiveShadow = q.shadows;
@@ -135,50 +168,92 @@ function buildTerrain(scene, q) {
 function buildSky(scene, q) {
   const sky = new Sky(); sky.scale.setScalar(10000); scene.add(sky);
   const u = sky.material.uniforms;
-  u.turbidity.value = 4.5; u.rayleigh.value = 1.3; u.mieCoefficient.value = 0.004; u.mieDirectionalG.value = 0.82;
-  const sun = new V3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(50), THREE.MathUtils.degToRad(135));
+  // three's Sky is calibrated for exposure ~0.5; our scene runs at 0.85, which bleached the sky white.
+  // Dim only the visible sky dome (the lighting environment keeps full strength).
+  const skyFrag = 'gl_FragColor = vec4( retColor, 1.0 );';
+  if (sky.material.fragmentShader.includes(skyFrag)) {
+    sky.material.uniforms.skyGain = { value: 0.55 };
+    sky.material.fragmentShader = 'uniform float skyGain;\n' + sky.material.fragmentShader.replace(skyFrag, 'gl_FragColor = vec4( retColor * skyGain, 1.0 );');
+  }
+  u.turbidity.value = 2.6; u.rayleigh.value = 2.2; u.mieCoefficient.value = 0.0035; u.mieDirectionalG.value = 0.86;
+  const sun = new V3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(56), THREE.MathUtils.degToRad(135));
   u.sunPosition.value.copy(sun);
   G.sunDir = sun.clone();
   G.sky = sky;
 
-  scene.add(new THREE.HemisphereLight(0xd6e8ff, 0x5a6040, 1.15));
-  const dl = new THREE.DirectionalLight(0xfff1dc, 2.6);
+  if (q.pbr && G.renderer) {
+    // image-based lighting: bake the sky into an environment map for realistic PBR reflections
+    const envScene = new THREE.Scene(); const envSky = new Sky(); envSky.scale.setScalar(1000);
+    for (const k in u) if (envSky.material.uniforms[k]) envSky.material.uniforms[k].value = u[k].value;
+    envScene.add(envSky);
+    const pm = new THREE.PMREMGenerator(G.renderer);
+    scene.environment = pm.fromScene(envScene).texture;
+    pm.dispose();
+    scene.environmentIntensity = 0.55; // r163+; harmless on r160
+  }
+  scene.add(new THREE.HemisphereLight(0xc8dcff, 0x4d5536, q.pbr ? 0.6 : 1.1));
+  const dl = new THREE.DirectionalLight(0xffe9cc, 2.8);
   dl.position.copy(sun).multiplyScalar(100);
   if (q.shadows) {
     dl.castShadow = true;
     dl.shadow.mapSize.set(q.shadowSize, q.shadowSize);
-    const c = dl.shadow.camera; c.left = c.bottom = -45; c.right = c.top = 45; c.near = 1; c.far = 260;
+    const sb = q.shadowBox || 45; const c = dl.shadow.camera; c.left = c.bottom = -sb; c.right = c.top = sb; c.near = 1; c.far = 300;
     dl.shadow.bias = -0.0006; dl.shadow.normalBias = 0.04;
   }
   scene.add(dl); scene.add(dl.target);
   G.sunLight = dl;
-  scene.fog = new THREE.Fog(0xc4d6e4, q.view * 0.35, q.view);
+  scene.fog = new THREE.Fog(0xa9c2dc, q.view * 0.35, q.view);
   G.fogBase = [q.view * 0.35, q.view];
 
-  // a few soft cloud sprites
-  const c = document.createElement('canvas'); c.width = c.height = 128;
-  const g = c.getContext('2d');
-  for (let i = 0; i < 14; i++) {
-    const x = 30 + Math.random() * 68, y = 50 + Math.random() * 28, r = 18 + Math.random() * 22;
-    const gr = g.createRadialGradient(x, y, 0, x, y, r);
-    gr.addColorStop(0, 'rgba(255,255,255,0.55)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
-    g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
-  }
-  const ct = new THREE.CanvasTexture(c); ct.colorSpace = THREE.SRGBColorSpace;
-  const cm = new THREE.SpriteMaterial({ map: ct, fog: false, depthWrite: false, transparent: true, opacity: 0.85 });
+  // cumulus clouds: several cloud textures with bright tops and grey bases, kept high and toward the horizon
+  const cloudTex = (seed) => {
+    const c = document.createElement('canvas'); c.width = 256; c.height = 128;
+    const g = c.getContext('2d'); const R = rng(seed);
+    const puffs = [];
+    for (let i = 0; i < 22; i++) {
+      const x = 40 + R() * 176, r = 14 + R() * 26 * (1 - Math.abs(x - 128) / 150);
+      puffs.push([x, 92 - r * (0.4 + R() * 0.6), r]);
+    }
+    for (const [x, y, r] of puffs) { // grey underside pass
+      const gr = g.createRadialGradient(x, y + r * 0.35, 0, x, y + r * 0.35, r);
+      gr.addColorStop(0, 'rgba(178,188,204,0.9)'); gr.addColorStop(1, 'rgba(178,188,204,0)');
+      g.fillStyle = gr; g.beginPath(); g.arc(x, y + r * 0.35, r, 0, 7); g.fill();
+    }
+    for (const [x, y, r] of puffs) { // sunlit tops
+      const gr = g.createRadialGradient(x - r * 0.2, y - r * 0.3, 0, x, y, r);
+      gr.addColorStop(0, 'rgba(255,255,255,0.95)'); gr.addColorStop(0.6, 'rgba(244,247,252,0.7)'); gr.addColorStop(1, 'rgba(240,244,250,0)');
+      g.fillStyle = gr; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+    }
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+  };
+  const cmats = [0, 1, 2].map(i => new THREE.SpriteMaterial({ map: cloudTex(900 + i), fog: false, depthWrite: false, transparent: true, opacity: 0.92 }));
   const R = rng(4242);
   G.clouds = [];
   for (let i = 0; i < q.clouds; i++) {
-    const s = new THREE.Sprite(cm);
-    const a = R() * Math.PI * 2, d = 80 + R() * 380;
-    s.position.set(Math.cos(a) * d, 170 + R() * 60, Math.sin(a) * d);
-    s.scale.set(160 + R() * 140, 70 + R() * 40, 1);
+    const s = new THREE.Sprite(cmats[i % 3]);
+    // stay inside the camera's far plane (view * 1.7) on every preset
+    const a = R() * Math.PI * 2, d = q.view * (0.45 + R() * 0.85);
+    const w = q.view * (0.35 + R() * 0.3);
+    s.position.set(Math.cos(a) * d, 180 + R() * q.view * 0.25, Math.sin(a) * d);
+    s.scale.set(w, w * 0.5, 1);
     scene.add(s); G.clouds.push(s);
   }
 }
 
 function buildWater(scene) {
   const wn = G.tex.water;
+  if (G.q.reflections && wn) {
+    wn.wrapS = wn.wrapT = THREE.RepeatWrapping;
+    const water = new Water(new THREE.PlaneGeometry(3000, 3000), {
+      textureWidth: 1024, textureHeight: 1024, waterNormals: wn, sunDirection: G.sunDir.clone(),
+      sunColor: 0xfff1dc, waterColor: 0x1d5568, distortionScale: 2.2, fog: true,
+    });
+    water.material.uniforms.size.value = 6;
+    water.rotation.x = -Math.PI / 2; water.position.y = WORLD.water;
+    scene.add(water);
+    G.water = water;
+    return;
+  }
   const mat = new THREE.MeshPhongMaterial({ color: 0x2b6e84, specular: 0x9fc4d4, shininess: 90, transparent: true, opacity: 0.86 });
   if (wn) {
     wn.wrapS = wn.wrapT = THREE.RepeatWrapping; wn.repeat.set(80, 80);
@@ -281,6 +356,9 @@ function buildTrees(scene, q) {
     let nearPoi = false;
     for (const p of POIS) if (Math.hypot(x - p.x, z - p.z) < p.r * 0.95) { nearPoi = true; break; }
     if (nearPoi) continue;
+    let onRoad = false;
+    for (let ox = -1; ox <= 1 && !onRoad; ox++) for (let oz = -1; oz <= 1; oz++) if (G.roadCells.has((Math.floor(x / 4) + ox) + ',' + (Math.floor(z / 4) + oz))) { onRoad = true; break; }
+    if (onRoad) continue;
     const key = Math.floor(x / 4) + ',' + Math.floor(z / 4);
     if (occupied.has(key)) continue; occupied.add(key);
     const type = (h > 20 || nz(x * 0.02, z * 0.02, 77) > 0.12) ? 'pine' : 'leaf';
@@ -288,9 +366,11 @@ function buildTrees(scene, q) {
     trees.push({ x, z, y: h, s, type, rot: R() * Math.PI * 2, hp: 100, alive: true, r: 0.34 * s, h: (type === 'pine' ? 10 : 7.5) * s });
   }
   const barkTex = ensureTex(G.tex.bark, '#5a4632').clone(); barkTex.needsUpdate = true; barkTex.repeat.set(1, 3);
-  const barkMat = new THREE.MeshLambertMaterial({ map: barkTex });
-  const leafMat = new THREE.MeshLambertMaterial({ map: leafTexture(), alphaTest: 0.5, side: THREE.DoubleSide });
-  const pineMat = new THREE.MeshLambertMaterial({ map: pineTexture(), alphaTest: 0.5, side: THREE.DoubleSide });
+  const barkMat = q.pbr
+    ? new THREE.MeshStandardMaterial({ map: barkTex, roughness: 0.95, normalMap: G.nrm && G.nrm.bark ? (() => { const n = prepNormal(G.nrm.bark).clone(); n.needsUpdate = true; n.repeat.set(1, 3); return n; })() : null })
+    : new THREE.MeshLambertMaterial({ map: barkTex });
+  const leafMat = noBackfaceFlip(new THREE.MeshLambertMaterial({ map: leafTexture(), alphaTest: 0.5, side: THREE.DoubleSide }));
+  const pineMat = noBackfaceFlip(new THREE.MeshLambertMaterial({ map: pineTexture(), alphaTest: 0.5, side: THREE.DoubleSide }));
   const trunkGeo = new THREE.CylinderGeometry(0.15, 0.3, 1, 7, 1, true); trunkGeo.translate(0, 0.5, 0);
   const pines = trees.filter(t => t.type === 'pine'), leafs = trees.filter(t => t.type === 'leaf');
   const mk = (list, folGeo, folMat, trunkH) => {
@@ -331,43 +411,169 @@ export function setTreeAlive(t, alive) {
 }
 
 // Grass cards that follow the player (medium/high only).
-let grassMesh = null, grassCenter = new V3(1e9, 0, 1e9);
+// Lambert lights the back of a double-sided card from below, which turns leaf/grass cards black when seen
+// from behind. Cards should light the same from both sides.
+export function noBackfaceFlip(mat) {
+  const prev = mat.onBeforeCompile;
+  mat.onBeforeCompile = (sh, r) => {
+    if (prev) prev(sh, r);
+    // includes are not expanded yet at this point, so swap in a patched copy of the chunk
+    sh.fragmentShader = sh.fragmentShader.replace('#include <normal_fragment_begin>',
+      THREE.ShaderChunk.normal_fragment_begin.replace('float faceDirection = gl_FrontFacing ? 1.0 : - 1.0;', 'float faceDirection = 1.0;'));
+  };
+  // distinct cache key per patched material, so three.js never reuses another material's program
+  const key = 'nbf:' + (prev ? prev.toString() : '');
+  mat.customProgramCacheKey = () => key;
+  return mat;
+}
+
+// ---------------------------------------------------------------- grass
+// GPU grass in the style of modern open-world games: every blade is real geometry placed by the vertex
+// shader on a world-anchored grid that follows the camera (blades never move or pop as you walk). Two
+// levels of detail: dense thin blades near the camera, then sparser, wider, camera-facing blades out to
+// 50-150 m. Blades take their colour from the ground texture underneath, so the far field fades into the
+// terrain with no visible edge. Height and grass coverage are read from a baked copy of the terrain.
+// pull the scanned ground colour toward a healthy green; used by both the terrain and the blades
+const GRASS_TINT = 'vec3(0.86, 1.04, 0.70)';
+const grassGreen = (c) => `mix(${c} * ${GRASS_TINT}, vec3(0.13, 0.23, 0.05), 0.5)`;
+// Ultra only: near: [spacing m, radius m, segments]   far: [spacing m, radius m]
+const GRASS_LOD = { near: [0.12, 38, 5], far: [0.4, 170] };
+const grassMats = [];
+function bladeGeometry(segs, count) {
+  const pos = [], idx = [];
+  for (let k = 0; k < segs; k++) { const t = k / segs, w = Math.pow(1 - t, 0.7); pos.push(-0.5 * w, t, 0, 0.5 * w, t, 0); }
+  pos.push(0, 1, 0);
+  for (let k = 0; k < segs - 1; k++) { const a = k * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+  const a = (segs - 1) * 2; idx.push(a, a + 1, segs * 2);
+  const geo = new THREE.InstancedBufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(pos.map((_, i) => (i % 3 === 2 ? 1 : 0)), 3));
+  geo.setIndex(idx);
+  geo.instanceCount = count;
+  geo.boundingSphere = new THREE.Sphere(new V3(), 1e5);
+  return geo;
+}
+function grassMaskTexture() {
+  // 0 under buildings and crates, so blades never poke through floors
+  const R = 1024, d = new Uint8Array(R * R).fill(255), k = R / WORLD.size;
+  for (const c of G.colliders) {
+    if (c.kind !== 'building' && c.kind !== 'crate') continue;
+    const x0 = Math.max(0, Math.floor((c.minX - 0.5 + WORLD.half) * k)), x1 = Math.min(R - 1, Math.ceil((c.maxX + 0.5 + WORLD.half) * k));
+    const z0 = Math.max(0, Math.floor((c.minZ - 0.5 + WORLD.half) * k)), z1 = Math.min(R - 1, Math.ceil((c.maxZ + 0.5 + WORLD.half) * k));
+    for (let z = z0; z <= z1; z++) d.fill(0, z * R + x0, z * R + x1 + 1);
+  }
+  const t = new THREE.DataTexture(d, R, R, THREE.RedFormat, THREE.UnsignedByteType);
+  t.minFilter = t.magFilter = THREE.NearestFilter; t.needsUpdate = true;
+  return t;
+}
+function terrainDataTexture() {
+  const W = SEG + 1, d = new Float32Array(W * W * 2);
+  for (let k = 0; k < W * W; k++) { d[k * 2] = HEIGHTS[k]; d[k * 2 + 1] = GRASSW[k]; }
+  const t = new THREE.DataTexture(d, W, W, THREE.RGFormat, THREE.FloatType);
+  t.minFilter = t.magFilter = THREE.NearestFilter; t.needsUpdate = true;
+  return t;
+}
+const GRASS_VERT_HEAD = /* glsl */`
+uniform sampler2D gH; uniform sampler2D gMask; uniform sampler2D gTex;
+uniform float gRes, gCell, gSide, gSpacing, gTime, gFar;
+uniform vec2 gSize; uniform vec4 gFade;
+varying vec3 vGCol;
+float gHash(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+vec2 gHash2(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973)); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.xx + p3.yz) * p3.zy); }
+vec2 gTerrain(vec2 xz) { // same triangle interpolation as terrainHeight() in JS
+  vec2 f = (xz + ${WORLD.half.toFixed(1)}) / gCell; vec2 c = floor(f); vec2 uv = f - c;
+  if (c.x < 0.0 || c.y < 0.0 || c.x > gRes - 2.0 || c.y > gRes - 2.0) return vec2(-20.0, 0.0);
+  ivec2 i = ivec2(c);
+  vec2 a = texelFetch(gH, i, 0).rg, b = texelFetch(gH, i + ivec2(1, 0), 0).rg;
+  vec2 e = texelFetch(gH, i + ivec2(0, 1), 0).rg, d = texelFetch(gH, i + ivec2(1, 1), 0).rg;
+  if (uv.x + uv.y <= 1.0) return a + (b - a) * uv.x + (e - a) * uv.y;
+  return d + (e - d) * (1.0 - uv.x) + (b - d) * (1.0 - uv.y);
+}
+`;
+const GRASS_VERT_MAIN = /* glsl */`
+  vec3 gPos = vec3(0.0, -2000.0, 0.0); // culled blades collapse to a point and draw nothing
+  vec3 gN = vec3(0.0, 1.0, 0.0);
+  vGCol = vec3(0.0);
+  {
+    float id = float(gl_InstanceID);
+    vec2 cell = floor(cameraPosition.xz / gSpacing) + vec2(mod(id, gSide), floor(id / gSide)) - floor(gSide * 0.5);
+    vec2 root = (cell + gHash2(cell + 0.17)) * gSpacing;
+    float r1 = gHash(cell * 1.37 + 5.1);
+    vec3 toCam3 = cameraPosition - vec3(root.x, cameraPosition.y, root.y);
+    float dist = length(cameraPosition.xz - root);
+    float dens = smoothstep(gFade.x, gFade.y, dist) * (1.0 - smoothstep(gFade.z, gFade.w, dist));
+    if (r1 < dens) {
+      vec2 ter = gTerrain(root);
+      float camH = cameraPosition.y - ter.x;
+      float mask = texelFetch(gMask, ivec2(clamp((root + ${WORLD.half.toFixed(1)}) * ${(1024 / WORLD.size).toFixed(4)}, 0.0, 1023.0)), 0).r;
+      float cover = smoothstep(0.4, 0.8, ter.y) * mask * (1.0 - smoothstep(60.0, 110.0, camH));
+      vec4 clip = projectionMatrix * viewMatrix * vec4(root.x, ter.x + 0.3, root.y, 1.0);
+      bool inView = clip.w > -1.5 && abs(clip.x) < clip.w * 1.15 + 1.5 && abs(clip.y) < clip.w * 1.15 + 1.5;
+      if (inView && ter.x > 1.2 && gHash(cell * 2.71 + 1.3) < cover) {
+        float r3 = gHash(cell * 0.73 + 9.2), r4 = gHash(cell * 3.1 + 2.2);
+        float clump = gHash(floor(root / 2.7));
+        float yaw = r3 * 6.2832;
+        vec2 face = vec2(cos(yaw), sin(yaw));
+        vec2 toCam = normalize(cameraPosition.xz - root + 1e-4);
+        face = normalize(mix(face, toCam * sign(dot(face, toCam) + 1e-3), gFar * 0.9)); // far blades face the camera
+        vec2 right = vec2(-face.y, face.x);
+        float edge = smoothstep(gFade.z, gFade.w, dist);
+        float hgt = gSize.y * (0.55 + 0.7 * r4) * (0.75 + 0.5 * clump) * (1.0 - 0.75 * edge) * mix(0.5, 1.0, cover);
+        float wid = gSize.x * (0.7 + 0.6 * r3) * (1.0 + 0.6 * smoothstep(gFade.y, gFade.w, dist) * gFar);
+        float t = position.y, bend = t * t;
+        vec2 wdir = vec2(0.87, 0.49);
+        float gust = 0.5 + 0.5 * sin(dot(root, wdir) * 0.16 - gTime * 1.4 + sin(dot(root, vec2(-0.3, 0.9)) * 0.07) * 2.0);
+        float sway = 0.12 + 0.5 * gust * gust + 0.06 * sin(gTime * 3.3 + r3 * 40.0);
+        vec2 off = (face * (r4 - 0.35) * 0.55 + wdir * sway) * hgt * bend;
+        float y = t * hgt * (1.0 - 0.3 * bend * min(1.0, length(off) / max(hgt, 1e-3)));
+        gPos = vec3(root.x, ter.x - 0.03, root.y) + vec3(right.x, 0.0, right.y) * position.x * wid + vec3(off.x, y, off.y);
+        vec3 f3 = vec3(face.x, 0.0, face.y), r3v = vec3(right.x, 0.0, right.y);
+        gN = normalize(mix(normalize(f3 + r3v * position.x * 1.6), vec3(0.0, 1.0, 0.0), 0.55 + 0.35 * gFar));
+        // colour from the ground texture under the blade (same blend as the terrain shader)
+        vec3 ground = ${grassGreen('mix(textureLod(gTex, root * 0.12, 4.0).rgb, textureLod(gTex, root * 0.023, 2.0).rgb, 0.5)')};
+        ground = mix(ground, ground * vec3(1.15, 1.0, 0.6), clump * 0.35);
+        vec3 base = ground * mix(0.5, 0.85, gFar), tip = ground * vec3(1.1, 1.42, 0.92);
+        vGCol = mix(base, tip, smoothstep(0.0, 1.0, t)) * (0.88 + 0.24 * r3);
+      }
+    }
+  }
+`;
+function grassLayer(scene, q, lod, far, data) {
+  const [spacing, radius] = far ? lod.far : lod.near;
+  const side = Math.ceil((2 * radius) / spacing) + 1;
+  const geo = bladeGeometry(far ? 1 : lod.near[2], side * side);
+  const nearR = lod.near[1];
+  const fade = far ? new THREE.Vector4(nearR * 0.55, nearR * 0.95, radius * 0.55, radius) : new THREE.Vector4(-2, -1, nearR * 0.6, nearR);
+  const u = {
+    gH: { value: data.h }, gMask: { value: data.mask }, gTex: { value: ensureTex(G.tex.grass, '#5d7a3a') },
+    gRes: { value: SEG + 1 }, gCell: { value: CW }, gSide: { value: side }, gSpacing: { value: spacing },
+    gTime: { value: 0 }, gFar: { value: far ? 1 : 0 },
+    gSize: { value: new THREE.Vector2(far ? 0.13 : 0.05, 0.48) }, gFade: { value: fade },
+  };
+  const mat = new THREE.MeshLambertMaterial({ side: THREE.DoubleSide });
+  mat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, u);
+    sh.vertexShader = GRASS_VERT_HEAD + sh.vertexShader
+      .replace('#include <beginnormal_vertex>', GRASS_VERT_MAIN + '\nvec3 objectNormal = gN;')
+      .replace('#include <begin_vertex>', 'vec3 transformed = gPos;');
+    sh.fragmentShader = 'varying vec3 vGCol;\n' + sh.fragmentShader.replace('#include <color_fragment>', 'diffuseColor.rgb *= vGCol;');
+  };
+  noBackfaceFlip(mat);
+  mat.customProgramCacheKey = () => 'grass-gpu';
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false; mesh.receiveShadow = !!q.shadows; mesh.userData.noAO = true;
+  mesh.onBeforeRender = () => { u.gTime.value = performance.now() / 1000; };
+  scene.add(mesh);
+  grassMats.push(mat);
+}
 function buildGrass(scene, q) {
-  if (!q.grass) return;
-  const c = document.createElement('canvas'); c.width = 128; c.height = 128;
-  const g = c.getContext('2d'); const R = rng(11);
-  for (let i = 0; i < 70; i++) {
-    const x = 6 + R() * 116, h = 50 + R() * 76, bend = (R() - 0.5) * 24;
-    g.strokeStyle = `hsl(${80 + R() * 30},${35 + R() * 20}%,${22 + R() * 20}%)`; g.lineWidth = 2 + R() * 2;
-    g.beginPath(); g.moveTo(x, 128); g.quadraticCurveTo(x + bend * 0.3, 128 - h * 0.6, x + bend, 128 - h); g.stroke();
-  }
-  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
-  const p1 = new THREE.PlaneGeometry(1.4, 0.7); p1.translate(0, 0.35, 0);
-  const p2 = p1.clone().rotateY(Math.PI / 2);
-  const geo = mergeGeometries([p1, p2]);
-  const n = geo.attributes.normal; for (let i = 0; i < n.count; i++) n.setXYZ(i, 0, 1, 0);
-  const mat = new THREE.MeshLambertMaterial({ map: tex, alphaTest: 0.45, side: THREE.DoubleSide, color: 0xc8d8a0 });
-  grassMesh = new THREE.InstancedMesh(geo, mat, q.grass);
-  grassMesh.frustumCulled = false;
-  scene.add(grassMesh);
+  if (!q.bladeGrass) return; // too heavy for Low/Medium/High; their ground texture carries the look
+  const lod = GRASS_LOD;
+  const data = { h: terrainDataTexture(), mask: grassMaskTexture() };
+  grassLayer(scene, q, lod, false, data);
+  grassLayer(scene, q, lod, true, data);
 }
-export function updateGrass(px, pz) {
-  if (!grassMesh) return;
-  if (Math.hypot(px - grassCenter.x, pz - grassCenter.z) < 12) return;
-  grassCenter.set(px, 0, pz);
-  const n = grassMesh.count, R = rng((Math.floor(px) * 73856093) ^ (Math.floor(pz) * 19349663));
-  const m = new THREE.Matrix4(), qt = new THREE.Quaternion(), up = new V3(0, 1, 0);
-  let k = 0;
-  for (let i = 0; i < n * 3 && k < n; i++) {
-    const a = R() * Math.PI * 2, d = Math.sqrt(R()) * 42;
-    const x = px + Math.cos(a) * d, z = pz + Math.sin(a) * d, h = terrainHeight(x, z);
-    if (h < 1.5 || h > 50 || terrainSlopeY(x, z) < 0.85) continue;
-    qt.setFromAxisAngle(up, R() * 3.14); const s = 0.7 + R() * 0.8;
-    m.compose(new V3(x, h - 0.05, z), qt, new V3(s, s, s)); grassMesh.setMatrixAt(k++, m);
-  }
-  m.makeScale(0, 0, 0); for (; k < n; k++) grassMesh.setMatrixAt(k, m);
-  grassMesh.instanceMatrix.needsUpdate = true;
-}
+export function updateGrass() { /* blades follow the camera on the GPU */ }
 
 // ---------------------------------------------------------------- rocks
 function buildRocks(scene, q, rockGltf) {
@@ -377,7 +583,7 @@ function buildRocks(scene, q, rockGltf) {
     rockGltf.scene.traverse(o => { if (o.isMesh && !geo) { geo = o.geometry.clone().applyMatrix4(o.matrixWorld); mat = o.material; } });
     if (geo) {
       // the scan is ~12k triangles; decimate it so dozens of instances stay cheap
-      const keep = { 160: 0.11, 200: 0.2, 256: 0.4 }[q.terrainSeg] || 0.15;
+      const keep = q.rockKeep || { 160: 0.11, 200: 0.2, 256: 0.4 }[q.terrainSeg] || 0.15;
       try {
         for (const k of Object.keys(geo.attributes)) if (!['position', 'normal', 'uv'].includes(k)) geo.deleteAttribute(k);
         geo = new SimplifyModifier().modify(geo, Math.floor(geo.attributes.position.count * (1 - keep)));
@@ -436,41 +642,90 @@ function gableEnds(w, d, rh) {
 function buildBuildings(scene, q) {
   const R = rng(99);
   const bucket = {};
+  const T = 0.25;          // wall thickness
+  const SH = LEVEL_H;      // storey height (matches the build grid, so stairs reuse the ramp code)
+  // local -> world for building b (rotation is 0 or 90 degrees)
+  const toWorld = (lx, lz, b) => ({ x: b.x + lx * Math.cos(b.rot) + lz * Math.sin(b.rot), z: b.z - lx * Math.sin(b.rot) + lz * Math.cos(b.rot) });
   const add = (key, geo, lx, ly, lz, b) => {
-    // local -> world for building b (rotation is a multiple of 90deg)
     geo.translate(lx, ly, lz); geo.rotateY(b.rot); geo.translate(b.x, b.y, b.z);
     (bucket[key] = bucket[key] || []).push(geo);
   };
-  const buildings = [];
-  const overlaps = (x, z, w, d) => buildings.some(o => Math.abs(o.x - x) < (o.W + w) / 2 + 5 && Math.abs(o.z - z) < (o.D + d) / 2 + 5);
-
-  const windowsOn = (b, w, h, d, rows, y0, spacing) => {
-    for (let r = 0; r < rows; r++) {
-      const y = y0 + r * 3.3;
-      for (const side of [-1, 1]) {
-        const n = Math.max(1, Math.floor(w / spacing));
-        for (let i = 0; i < n; i++) {
-          const x = -w / 2 + (i + 0.5) * (w / n);
-          if (side === 1 && r === 0 && Math.abs(x) < 1.4) continue; // door spot
-          add('glass', new THREE.BoxGeometry(1.2, 1.3, 0.06), x, y, side * (d / 2 + 0.03), b);
-          add('trim', new THREE.BoxGeometry(1.45, 0.14, 0.14), x, y - 0.72, side * (d / 2 + 0.05), b);
-          add('trim', new THREE.BoxGeometry(1.45, 0.1, 0.1), x, y + 0.7, side * (d / 2 + 0.04), b);
-        }
-      }
-      for (const side of [-1, 1]) {
-        const n = Math.max(1, Math.floor(d / spacing));
-        for (let i = 0; i < n; i++) {
-          const z = -d / 2 + (i + 0.5) * (d / n);
-          add('glass', new THREE.BoxGeometry(0.06, 1.3, 1.2), side * (w / 2 + 0.03), y, z, b);
-          add('trim', new THREE.BoxGeometry(0.14, 0.14, 1.45), side * (w / 2 + 0.05), y - 0.72, z, b);
-        }
-      }
+  // a textured box in building-local space; optionally solid (collider kind 'building' or 'crate')
+  const box = (key, b, lx, ly, lz, sx, sy, sz, kind = 'building', ts = 2.5) => {
+    if (sx <= 0.01 || sy <= 0.01 || sz <= 0.01) return;
+    add(key, uvBox(sx, sy, sz, ts), lx, ly + sy / 2, lz, b);
+    if (!kind) return;
+    const c = toWorld(lx, lz, b), rx = b.rot ? sz : sx, rz = b.rot ? sx : sz;
+    G.colliders.push({ minX: c.x - rx / 2, maxX: c.x + rx / 2, minY: b.y + ly, maxY: b.y + ly + sy, minZ: c.z - rz / 2, maxZ: c.z + rz / 2, kind, ref: b });
+  };
+  // a wall along local x (axis 'x', at z = at) or local z (axis 'z', at x = at), from a0 to a1, with openings
+  // [{ u0, u1, v0, v1, glass }] in wall coordinates (u along the wall, v up from base y0)
+  const wall = (key, b, axis, at, a0, a1, y0, h, openings = []) => {
+    const piece = (u0, u1, v0, v1) => {
+      const u = (u0 + u1) / 2, len = u1 - u0;
+      if (axis === 'x') box(key, b, u, y0 + v0, at, len, v1 - v0, T); else box(key, b, at, y0 + v0, u, T, v1 - v0, len);
+    };
+    // split the wall into columns at every opening edge, then fill each column around the openings in it
+    const xs = [a0, a1];
+    for (const o of openings) xs.push(clamp(o.u0, a0, a1), clamp(o.u1, a0, a1));
+    const cols = [...new Set(xs.map(v => +v.toFixed(3)))].sort((p, r) => p - r);
+    for (let i = 0; i < cols.length - 1; i++) {
+      const u0 = cols[i], u1 = cols[i + 1], mid = (u0 + u1) / 2;
+      if (u1 - u0 < 0.01) continue;
+      const holes = openings.filter(o => o.u0 <= mid && o.u1 >= mid).sort((p, r) => p.v0 - r.v0);
+      let v = 0;
+      for (const o of holes) { if (o.v0 > v) piece(u0, u1, v, o.v0); v = Math.max(v, o.v1); }
+      if (v < h) piece(u0, u1, v, h);
+    }
+    for (const o of openings) {
+      if (!o.glass) continue;
+      const u = (o.u0 + o.u1) / 2, len = o.u1 - o.u0, vh = o.v1 - o.v0;
+      if (axis === 'x') add('glass', new THREE.BoxGeometry(len, vh, 0.04), u, y0 + o.v0 + vh / 2, at, b);
+      else add('glass', new THREE.BoxGeometry(0.04, vh, len), at, y0 + o.v0 + vh / 2, u, b);
+      // frame: sill, head and jambs
+      const fr = (lu, lv, su, sv) => { if (axis === 'x') add('trim', new THREE.BoxGeometry(su, sv, T + 0.12), lu, y0 + lv, at, b); else add('trim', new THREE.BoxGeometry(T + 0.12, sv, su), at, y0 + lv, lu, b); };
+      fr(u, o.v0 - 0.04, len + 0.2, 0.08); fr(u, o.v1 + 0.04, len + 0.2, 0.08);
+      fr(o.u0 - 0.04, o.v0 + vh / 2, 0.08, vh); fr(o.u1 + 0.04, o.v0 + vh / 2, 0.08, vh);
+      fr(u, o.v0 + vh / 2, 0.05, vh); // mullion
     }
   };
-  const door = (b, d, mat = 'door') => {
-    add(mat, new THREE.BoxGeometry(1.4, 2.4, 0.1), 0, 1.2, d / 2 + 0.05, b);
-    add('trim', new THREE.BoxGeometry(1.7, 0.15, 0.2), 0, 2.45, d / 2 + 0.08, b);
+  // windows spread along a wall of length len, skipping a door gap around u = 0 if asked
+  const windowsFor = (len, storey, skipDoor, high = false) => { // skipDoor: half-width of a door gap to keep clear (0 = none)
+    const out = [], n = Math.max(1, Math.floor(len / 3.2));
+    for (let i = 0; i < n; i++) {
+      const u = -len / 2 + (i + 0.5) * (len / n);
+      if (skipDoor && Math.abs(u) < skipDoor + 0.8) continue;
+      if (Math.abs(u) > len / 2 - 0.9) continue;
+      out.push({ u0: u - 0.6, u1: u + 0.6, v0: storey * SH + (high ? 2.0 : 1.0), v1: storey * SH + (high ? 2.9 : 2.3), glass: true });
+    }
+    return out;
   };
+  // floor slab over a region with an optional rectangular hole (for stairs)
+  const slab = (key, b, x0, x1, z0, z1, y, hole, kind = 'building') => {
+    const rect = (a0, a1, c0, c1) => box(key, b, (a0 + a1) / 2, y - 0.25, (c0 + c1) / 2, a1 - a0, 0.25, c1 - c0, kind, 3);
+    if (!hole) { rect(x0, x1, z0, z1); return; }
+    rect(x0, hole.x0, z0, z1); rect(hole.x1, x1, z0, z1);
+    rect(hole.x0, hole.x1, z0, hole.z0); rect(hole.x0, hole.x1, hole.z1, z1);
+  };
+  // stairs: a solid stepped block whose walkable surface is a ramp (reuses the build-ramp collision)
+  const stairs = (key, b, x0, z0, z1, yBase) => {
+    const x1 = x0 + CELL, steps = 12;
+    for (let i = 0; i < steps; i++) box(key, b, x0 + (i + 0.5) * CELL / steps, yBase, (z0 + z1) / 2, CELL / steps, (i + 1) * SH / steps, z1 - z0, null);
+    // invisible step colliders keep you from walking into the side of the stairs (each < step-up height)
+    for (let i = 0; i < 8; i++) {
+      const c = toWorld(x0 + (i + 0.5) * CELL / 8, (z0 + z1) / 2, b), hx = b.rot ? (z1 - z0) / 2 : CELL / 16, hz = b.rot ? CELL / 16 : (z1 - z0) / 2;
+      G.colliders.push({ minX: c.x - hx, maxX: c.x + hx, minY: b.y + yBase - 0.2, maxY: b.y + yBase + i * SH / 8, minZ: c.z - hz, maxZ: c.z + hz, kind: 'building', ref: b });
+    }
+    const c = toWorld((x0 + x1) / 2, (z0 + z1) / 2, b);
+    const dx = Math.cos(b.rot), dz = -Math.sin(b.rot);
+    const a = toWorld(x0, z0, b), e = toWorld(x1, z1, b);
+    G.ramps.push({ building: b, cx: c.x, cz: c.z, dx: Math.round(dx), dz: Math.round(dz), y0: b.y + yBase,
+      minX: Math.min(a.x, e.x), maxX: Math.max(a.x, e.x), minZ: Math.min(a.z, e.z), maxZ: Math.max(a.z, e.z) });
+    return { x0, x1, z0, z1 };
+  };
+
+  const buildings = [];
+  const overlaps = (x, z, w, d) => buildings.some(o => Math.abs(o.x - x) < (o.W + w) / 2 + 5 && Math.abs(o.z - z) < (o.D + d) / 2 + 5);
   const gable = (b, w, h, d, roofMat, endMat) => {
     const a = 0.52, rh = (d / 2) * Math.tan(a), L = (d / 2) / Math.cos(a) + 0.55;
     for (const s of [-1, 1]) {
@@ -479,66 +734,102 @@ function buildBuildings(scene, q) {
       add(roofMat, g, 0, h + rh / 2 + 0.1, s * d / 4, b);
     }
     add(endMat, gableEnds(w, d, rh), 0, h, 0, b);
+    // rough stepped collision so you can stand on the roof
+    box(roofMat, b, 0, h, 0, w, rh * 0.35, d * 0.75, 'building'); bucket[roofMat].pop();
+    box(roofMat, b, 0, h, 0, w, rh * 0.8, d * 0.3, 'building'); bucket[roofMat].pop();
     return rh;
+  };
+  const furniture = (b, storey, w, d, avoid) => {
+    // a table and a shelf per floor: cover inside rooms, and wood to harvest
+    const y = storey * SH;
+    const tx = (R() - 0.5) * (w - 4), tz = (R() - 0.2) * (d - 4) * 0.5;
+    if (!avoid || tx < avoid.x0 - 1 || tx > avoid.x1 + 1 || tz > avoid.z1 + 1) {
+      box('planks', b, tx, y + 0.72, tz, 1.6, 0.08, 0.9, null);
+      for (const [lx, lz] of [[-0.7, -0.35], [0.7, -0.35], [-0.7, 0.35], [0.7, 0.35]]) box('planks', b, tx + lx, y, tz + lz, 0.08, 0.72, 0.08, null);
+      const c = toWorld(tx, tz, b), hx = b.rot ? 0.45 : 0.8, hz = b.rot ? 0.8 : 0.45;
+      G.colliders.push({ minX: c.x - hx, maxX: c.x + hx, minY: b.y + y, maxY: b.y + y + 0.8, minZ: c.z - hz, maxZ: c.z + hz, kind: 'crate' });
+    }
+    box('planks', b, -w / 2 + T + 0.3, y, (R() - 0.5) * (d - 3), 0.5, 1.9, 1.4, 'crate', 1.5);
   };
 
   const make = (type, x, z, rot, yOverride) => {
-    let w, d, h;
-    if (type === 'cabin') { w = 7 + R() * 3; d = 6 + R() * 2; h = 3.4; }
-    else if (type === 'house') { w = 9 + R() * 3; d = 7.5 + R() * 2; h = 3.6; }
-    else if (type === 'brick') { w = 10 + R() * 3; d = 8 + R() * 2; h = 7; }
-    else if (type === 'warehouse') { w = 16 + R() * 4; d = 11 + R() * 3; h = 7.5; }
-    else { w = 8 + R() * 4; d = 8 + R() * 4; h = 4 + R() * 5; } // concrete block
+    let w, d, storeys, wallMat, roof;
+    if (type === 'cabin') { w = 7 + R() * 3; d = 6.5 + R() * 2; storeys = 1; wallMat = 'planks'; roof = 'gable'; }
+    else if (type === 'house') { w = 9 + R() * 3; d = 7.5 + R() * 2; storeys = R() < 0.4 ? 2 : 1; wallMat = 'plaster'; roof = 'gable'; }
+    else if (type === 'brick') { w = 10 + R() * 3; d = 8.5 + R() * 2; storeys = 2; wallMat = 'brick'; roof = 'flat'; }
+    else if (type === 'warehouse') { w = 16 + R() * 4; d = 12 + R() * 3; storeys = 2; wallMat = 'metal'; roof = 'flat'; }
+    else { w = 8.5 + R() * 4; d = 8.5 + R() * 3; storeys = R() < 0.5 ? 2 : 1; wallMat = 'concrete'; roof = 'flat'; } // concrete block
+    const h = storeys * SH;
     const W = rot ? d : w, D = rot ? w : d;
     if (overlaps(x, z, W, D)) return null;
     let y = yOverride;
     if (y === undefined) { y = Infinity; for (const sx of [-1, 1]) for (const sz of [-1, 1]) y = Math.min(y, terrainHeight(x + sx * W / 2, z + sz * D / 2)); }
-    const b = { type, x, y, z, rot: rot ? Math.PI / 2 : 0, w, d, h, W, D };
-    // foundation
-    add('concrete', uvBox(w + 0.4, 3.2, d + 0.4), 0, -1.5, 0, b);
-    let top = h;
-    if (type === 'cabin') {
-      add('planks', uvBox(w, h, d), 0, h / 2, 0, b);
-      top = h + gable(b, w, h, d, 'roof', 'planks');
-      windowsOn(b, w, h, d, 1, 1.7, 3.2); door(b, d);
-      add('brick', uvBox(0.9, 2.2, 0.9), w / 2 - 1.2, h + 1.6, -d / 4, b);
-    } else if (type === 'house') {
-      add('plaster', uvBox(w, h, d, 3), 0, h / 2, 0, b);
-      top = h + gable(b, w, h, d, 'roof', 'plaster');
-      windowsOn(b, w, h, d, 1, 1.7, 3.0); door(b, d);
-    } else if (type === 'brick') {
-      add('brick', uvBox(w, h, d), 0, h / 2, 0, b);
-      add('concrete', uvBox(w + 0.3, 0.3, d + 0.3), 0, h + 0.15, 0, b);
-      add('concrete', uvBox(w + 0.3, 0.8, 0.3), 0, h + 0.7, d / 2, b);
-      add('concrete', uvBox(w + 0.3, 0.8, 0.3), 0, h + 0.7, -d / 2, b);
-      add('concrete', uvBox(0.3, 0.8, d), w / 2, h + 0.7, 0, b);
-      add('concrete', uvBox(0.3, 0.8, d), -w / 2, h + 0.7, 0, b);
-      windowsOn(b, w, h, d, 2, 1.7, 2.6); door(b, d);
-      add('trim', new THREE.BoxGeometry(2.6, 0.15, 1.2), 0, 2.8, d / 2 + 0.6, b);
-      top = h + 0.3;
-    } else if (type === 'warehouse') {
-      add('concrete', uvBox(w, 1.2, d), 0, 0.6, 0, b);
-      add('metal', uvBox(w, h - 1.2, d, 3), 0, 1.2 + (h - 1.2) / 2, 0, b);
-      add('metal', uvBox(w + 0.6, 0.3, d + 0.6, 3), 0, h + 0.15, 0, b);
-      add('door', new THREE.BoxGeometry(4.5, 4.2, 0.12), 0, 2.1, d / 2 + 0.06, b);
-      windowsOn(b, w, h, d, 1, 5.4, 4);
-      top = h + 0.3;
-    } else {
-      add('concrete', uvBox(w, h, d, 3), 0, h / 2, 0, b);
-      add('metal', uvBox(w * 0.4, 1.2, d * 0.4, 2), w * 0.15, h + 0.6, -d * 0.1, b);
-      top = h;
+    const b = { type, x, y, z, rot: rot ? Math.PI / 2 : 0, w, d, h, W, D, storeys, spots: [] };
+    // foundation (its top is the ground floor)
+    box('concrete', b, 0, -3.2, 0, w + 0.4, 3.2, d + 0.4);
+    const hw = w / 2, hd = d / 2;
+    const bigDoor = type === 'warehouse';
+    const door = bigDoor ? { u0: -2.2, u1: 2.2, v0: 0, v1: 4.2 } : { u0: -0.75, u1: 0.75, v0: 0, v1: 2.4 };
+    const backDoor = { u0: hw * 0.35 - 0.7, u1: hw * 0.35 + 0.7, v0: 0, v1: 2.4 };
+    // outer walls: front (+z) has the main door, back (-z) a back door; windows on every floor
+    const frontO = [door], backO = R() < 0.6 ? [backDoor] : [], sideL = [], sideR = [];
+    for (let s = 0; s < storeys; s++) {
+      const high = bigDoor && s === 0;
+      if (!(bigDoor && s === 0)) frontO.push(...windowsFor(w - 2 * T, s, s === 0 || bigDoor ? door.u1 : 0, false));
+      backO.push(...windowsFor(w - 2 * T, s, false, high).filter(o => !backO.some(p => p.v0 === 0 && o.u1 > p.u0 - 0.3 && o.u0 < p.u1 + 0.3)));
+      sideL.push(...windowsFor(d - 2 * T, s, false, high)); sideR.push(...windowsFor(d - 2 * T, s, false, high));
     }
-    G.colliders.push({ minX: x - W / 2, maxX: x + W / 2, minY: y - 3, maxY: y + top, minZ: z - D / 2, maxZ: z + D / 2, kind: 'building', ref: b });
-    // where loot / chests go: just outside the door (local +z) and beside the building
-    const front = new V3(0, 0, d / 2 + 1.6).applyAxisAngle(new V3(0, 1, 0), b.rot);
-    const side = new V3(w / 2 + 1.4, 0, -d / 4).applyAxisAngle(new V3(0, 1, 0), b.rot);
-    b.front = new V3(x + front.x, 0, z + front.z); b.side = new V3(x + side.x, 0, z + side.z);
+    wall(wallMat, b, 'x', hd - T / 2, -hw, hw, 0, h, frontO);
+    wall(wallMat, b, 'x', -hd + T / 2, -hw, hw, 0, h, backO);
+    wall(wallMat, b, 'z', -hw + T / 2, -hd + T, hd - T, 0, h, sideL);
+    wall(wallMat, b, 'z', hw - T / 2, -hd + T, hd - T, 0, h, sideR);
+    // door frames
+    add('trim', new THREE.BoxGeometry(door.u1 - door.u0 + 0.3, 0.15, T + 0.12), 0, door.v1 + 0.07, hd - T / 2, b);
+    // stairs along the back wall, and the upper floor with a hole above them
+    let st = null;
+    const ix0 = -hw + T, ix1 = hw - T, iz0 = -hd + T, iz1 = hd - T;
+    if (storeys > 1) {
+      st = stairs(type === 'brick' || type === 'block' ? 'concrete' : 'planks', b, ix1 - 0.2 - CELL, iz0 + 0.05, iz0 + 1.75, 0);
+      const hole = { x0: st.x0 - 0.1, x1: ix1, z0: iz0, z1: st.z1 + 0.15 };
+      // warehouses get a mezzanine over the back half only
+      slab('planks', b, ix0, ix1, iz0, bigDoor ? 0 : iz1, SH, hole);
+    }
+    // ceiling / roof
+    let top = h;
+    if (roof === 'gable') {
+      slab(wallMat === 'planks' ? 'planks' : 'plaster', b, -hw, hw, -hd, hd, h + 0.2, null);
+      top = h + gable(b, w, h, d, 'roof', wallMat);
+      if (type === 'cabin') box('brick', b, hw - 1.2, h + 0.4, -d / 4, 0.9, 2.4, 0.9);
+    } else {
+      box(wallMat === 'metal' ? 'metal' : 'concrete', b, 0, h, 0, w + 0.3, 0.3, d + 0.3, 'building', 3);
+      // parapet you can take cover behind on the roof
+      for (const s of [-1, 1]) { box('concrete', b, 0, h + 0.3, s * (hd + 0.0), w + 0.3, 0.8, 0.3); box('concrete', b, s * (hw + 0.0), h + 0.3, 0, 0.3, 0.8, d - 0.3); }
+      if (type === 'block') box('metal', b, w * 0.15, h + 0.3, -d * 0.1, w * 0.3, 1.2, d * 0.3); // roof vent
+      top = h + 0.3;
+    }
+    // furniture and loot spots on every floor
+    for (let s = 0; s < storeys; s++) {
+      if (bigDoor && s === 1) continue;
+      furniture(b, s, w, d, st);
+      for (let k = 0; k < 3; k++) {
+        const lx = (R() - 0.5) * (w - 3), lz = (R() * 0.5 + (s === 0 ? -0.1 : 0.05)) * (d - 3) * (R() < 0.5 ? 1 : 0.6);
+        if (st && lx > st.x0 - 0.8 && lz < st.z1 + 0.8) continue;
+        const p = toWorld(lx, lz, b); b.spots.push(new V3(p.x, y + s * SH, p.z));
+      }
+    }
+    if (bigDoor) { // mezzanine loot
+      const p = toWorld(-hw * 0.5, -hd * 0.5, b); b.spots.push(new V3(p.x, y + SH, p.z));
+      for (let k = 0; k < 4; k++) box('planks', b, -hw + 2 + k * 2.2, 0, hd * 0.45, 1.4, 1.4, 1.4, 'crate', 1.4); // crate stack by the door
+    }
+    // where things go outside: in front of the door and beside the building
+    const fr = toWorld(0, hd + 1.6, b), sd = toWorld(hw + 1.4, -d / 4, b);
+    b.front = new V3(fr.x, 0, fr.z); b.side = new V3(sd.x, 0, sd.z);
     b.top = y + top;
     buildings.push(b);
     return b;
   };
 
-  const styleTypes = { town: ['brick', 'house', 'brick', 'house'], cabin: ['cabin', 'cabin', 'house'], warehouse: ['warehouse', 'warehouse', 'block'], quarry: ['block', 'block', 'warehouse'] };
+  const styleTypes = { town: ['brick', 'house', 'brick', 'house', 'block'], cabin: ['cabin', 'cabin', 'house'], warehouse: ['warehouse', 'warehouse', 'block'], quarry: ['block', 'block', 'warehouse'] };
   for (const p of POIS) {
     const want = p.style === 'town' ? 7 : 5; let made = 0, tries = 0;
     while (made < want && tries++ < 80) {
@@ -556,8 +847,7 @@ function buildBuildings(scene, q) {
     if (make(R() < 0.6 ? 'cabin' : 'house', x, z, R() < 0.5)) extra++;
   }
 
-  // crates as cover
-  const crates = [];
+  // crates as cover outside
   for (const b of buildings) {
     if (R() < 0.55) {
       const c = b.side.clone().add(new V3((R() - 0.5) * 2, 0, (R() - 0.5) * 2));
@@ -565,36 +855,193 @@ function buildBuildings(scene, q) {
       const cb = { x: c.x, y, z: c.z, rot: 0 };
       add('planks', uvBox(1.4, 1.4, 1.4, 1.4), 0, 0.7, 0, cb);
       G.colliders.push({ minX: c.x - 0.7, maxX: c.x + 0.7, minY: y - 0.5, maxY: y + 1.4, minZ: c.z - 0.7, maxZ: c.z + 0.7, kind: 'crate' });
-      crates.push(c);
     }
   }
 
-  const T = G.tex;
+  const pbr = q.pbr;
   const mats = {
-    planks: new THREE.MeshLambertMaterial({ map: ensureTex(T.planks, '#8a6a48') }),
-    plaster: new THREE.MeshLambertMaterial({ map: ensureTex(T.plaster, '#d8d2c4') }),
-    brick: new THREE.MeshLambertMaterial({ map: ensureTex(T.brick, '#8b4a3a') }),
-    roof: new THREE.MeshLambertMaterial({ map: ensureTex(T.roof, '#6b3a2e') }),
-    concrete: new THREE.MeshLambertMaterial({ map: ensureTex(T.concrete, '#9a9a96') }),
-    metal: new THREE.MeshLambertMaterial({ map: ensureTex(T.metal, '#7d8790'), color: 0xb8c4cc }),
-    glass: new THREE.MeshPhongMaterial({ color: 0x1d2b36, specular: 0x8fb4cc, shininess: 120 }),
-    trim: new THREE.MeshLambertMaterial({ color: 0xe8e4da }),
-    door: new THREE.MeshLambertMaterial({ map: ensureTex(T.planks, '#5a4030'), color: 0x8a6a55 }),
+    planks: surfaceMat('planks', '#8a6a48'),
+    plaster: surfaceMat('plaster', '#d8d2c4', { roughness: 0.95, color: 0xcfc5b2 }),
+    brick: surfaceMat('brick', '#8b4a3a', { roughness: 0.9 }),
+    roof: surfaceMat('roof', '#6b3a2e', { roughness: 0.8 }),
+    concrete: surfaceMat('concrete', '#9a9a96', { roughness: 0.95 }),
+    metal: surfaceMat('metal', '#7d8790', { color: 0xb8c4cc, roughness: 0.45, metalness: 0.7 }),
+    glass: pbr ? new THREE.MeshStandardMaterial({ color: 0x9cc8e0, roughness: 0.05, metalness: 0.6, transparent: true, opacity: 0.45, depthWrite: false, emissive: 0x1a3040 })
+               : new THREE.MeshPhongMaterial({ color: 0x9cc8e0, specular: 0xffffff, shininess: 140, transparent: true, opacity: 0.45, depthWrite: false, emissive: 0x1a3040 }),
+    trim: pbr ? new THREE.MeshStandardMaterial({ color: 0xc9c3b6, roughness: 0.7 }) : new THREE.MeshLambertMaterial({ color: 0xc9c3b6 }),
+    door: surfaceMat('planks', '#5a4030', { color: 0x8a6a55 }),
   };
   for (const k in bucket) {
+    if (!bucket[k].length) continue;
+    // interior walls need both sides lit; the merged mesh is one draw call per material
     const mesh = new THREE.Mesh(mergeGeometries(bucket[k]), mats[k]);
     mesh.castShadow = q.shadows && k !== 'glass' && k !== 'trim'; mesh.receiveShadow = q.shadows;
+    if (k === 'glass') mesh.renderOrder = 2;
     scene.add(mesh);
   }
   G.buildings = buildings;
   G.buildMats = mats;
 }
 
+// ---------------------------------------------------------------- roads
+// Dirt/asphalt ribbons laid over the terrain, joining the named places (a minimum spanning tree plus a loop).
+function buildRoads(scene, q) {
+  const pts = POIS.map(p => ({ x: p.x, z: p.z }));
+  const edges = [], inTree = [0];
+  while (inTree.length < pts.length) {
+    let best = null;
+    for (const i of inTree) for (let j = 0; j < pts.length; j++) {
+      if (inTree.includes(j)) continue;
+      const d = Math.hypot(pts[i].x - pts[j].x, pts[i].z - pts[j].z);
+      if (!best || d < best.d) best = { i, j, d };
+    }
+    edges.push(best); inTree.push(best.j);
+  }
+  edges.push({ i: 1, j: 5 }, { i: 2, j: 8 }); // a couple of extra links so it isn't a pure tree
+  const W = 5.5, pos = [], uv = [], idx = [];
+  G.roads = []; G.roadCells = new Set();
+  for (const e of edges) {
+    const a = pts[e.i], b = pts[e.j];
+    const L = Math.hypot(b.x - a.x, b.z - a.z), n = Math.ceil(L / 3);
+    // gentle S-bend so roads don't look ruled
+    const nx = -(b.z - a.z) / L, nz = (b.x - a.x) / L, bend = (e.i * 7 + e.j * 3) % 2 ? 1 : -1;
+    const line = [];
+    for (let k = 0; k <= n; k++) {
+      const t = k / n, off = Math.sin(t * Math.PI) * 18 * bend + Math.sin(t * Math.PI * 3) * 5;
+      line.push({ x: a.x + (b.x - a.x) * t + nx * off, z: a.z + (b.z - a.z) * t + nz * off });
+    }
+    G.roads.push(line);
+    for (const p of line) G.roadCells.add(Math.floor(p.x / 4) + ',' + Math.floor(p.z / 4));
+    let v = 0;
+    for (let k = 0; k <= n; k++) {
+      const p = line[k], pn = line[Math.min(n, k + 1)], pp = line[Math.max(0, k - 1)];
+      let tx = pn.x - pp.x, tz = pn.z - pp.z; const tl = Math.hypot(tx, tz) || 1; tx /= tl; tz /= tl;
+      const base = pos.length / 3;
+      for (const s of [-1, 1]) {
+        const x = p.x - tz * s * W / 2, z = p.z + tx * s * W / 2;
+        pos.push(x, terrainHeight(x, z) + 0.06, z); uv.push(s < 0 ? 0 : 1, v);
+      }
+      v += 3 / 6;
+      const under = terrainHeight(p.x, p.z) < 0.6;
+      if (k > 0 && !under) idx.push(base - 2, base - 1, base, base - 1, base + 1, base);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx); geo.computeVertexNormals();
+  // packed dirt with tyre ruts, drawn on a canvas
+  const c = document.createElement('canvas'); c.width = 64; c.height = 128; const g = c.getContext('2d');
+  g.fillStyle = '#7d6a4e'; g.fillRect(0, 0, 64, 128);
+  for (let i = 0; i < 900; i++) { g.fillStyle = `rgba(${Math.random() < 0.5 ? '40,30,20' : '190,170,130'},${Math.random() * 0.25})`; g.fillRect(Math.random() * 64, Math.random() * 128, 2, 2); }
+  g.fillStyle = 'rgba(60,45,30,0.35)'; g.fillRect(14, 0, 8, 128); g.fillRect(42, 0, 8, 128);
+  const grad = g.createLinearGradient(0, 0, 64, 0); grad.addColorStop(0, 'rgba(90,110,50,0.9)'); grad.addColorStop(0.12, 'rgba(90,110,50,0)'); grad.addColorStop(0.88, 'rgba(90,110,50,0)'); grad.addColorStop(1, 'rgba(90,110,50,0.9)');
+  g.fillStyle = grad; g.fillRect(0, 0, 64, 128);
+  const tex = new THREE.CanvasTexture(c); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
+  const mat = new THREE.MeshLambertMaterial({ map: tex, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+  const mesh = new THREE.Mesh(geo, mat); mesh.receiveShadow = q.shadows; mesh.userData.noAO = true;
+  scene.add(mesh);
+}
+
+// ---------------------------------------------------------------- props: cars and shipping containers
+// Solid cover you can harvest for metal; they break apart once harvested out.
+function buildProps(scene, q) {
+  const R = rng(2024);
+  G.props = [];
+  const lam = (c, o = {}) => (q.pbr ? new THREE.MeshStandardMaterial({ color: c, roughness: 0.5, metalness: 0.3, ...o }) : new THREE.MeshLambertMaterial({ color: c, ...o }));
+  const dark = lam(0x1d2024), glass = lam(0x22303a, q.pbr ? { roughness: 0.1, metalness: 0.6 } : {}), chrome = lam(0xb8bcc0, q.pbr ? { metalness: 0.9, roughness: 0.25 } : {});
+  const lightM = new THREE.MeshBasicMaterial({ color: 0xfff2c0 }), tailM = new THREE.MeshBasicMaterial({ color: 0xb02020 });
+  const carCols = [0xc23b2e, 0x2e6fc2, 0xe0c04a, 0x3a9a5a, 0xe8e8e8, 0x6a4a8a, 0x2a2a2a, 0xd8742a];
+  const wheelGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.26, 14); wheelGeo.rotateZ(Math.PI / 2);
+  const free = (x, z, r) => terrainHeight(x, z) > 1 && !G.buildings.some(b => Math.abs(x - b.x) < b.W / 2 + r && Math.abs(z - b.z) < b.D / 2 + r) &&
+    !G.props.some(p => Math.hypot(p.x - x, p.z - z) < r + p.r);
+  const addProp = (group, x, z, rot, hx, hz, h, mat, hp, r) => {
+    // sit on the average height of the four corners; give up on slopes where it would float or sink
+    const cs = Math.cos(rot), sn = Math.sin(rot), hs = [];
+    for (const [a, c] of [[-hx, -hz], [hx, -hz], [-hx, hz], [hx, hz]]) hs.push(terrainHeight(x + a * cs + c * sn, z - a * sn + c * cs));
+    if (Math.max(...hs) - Math.min(...hs) > 0.9) return false;
+    const y = hs.reduce((p, v) => p + v, 0) / 4 - 0.08;
+    // merge the parts per material: a car is ~15 boxes but only needs 5 draw calls
+    const byMat = new Map();
+    for (const o of group.children) { o.updateMatrix(); const g = o.geometry.clone().applyMatrix4(o.matrix); (byMat.get(o.material) || byMat.set(o.material, []).get(o.material)).push(g); }
+    group.clear();
+    for (const [m, list] of byMat) group.add(new THREE.Mesh(mergeGeometries(list.map(g => g.index ? g.toNonIndexed() : g)), m));
+    group.position.set(x, y, z); group.rotation.y = rot;
+    group.traverse(o => { if (o.isMesh) { o.castShadow = q.shadows; o.receiveShadow = q.shadows; } });
+    scene.add(group);
+    const swap = Math.abs(Math.sin(rot)) > 0.7, ex = swap ? hz : hx, ez = swap ? hx : hz;
+    const p = { id: G.props.length, x, z, y, r, mesh: group, mat, hp, maxHp: hp, alive: true };
+    p.col = { minX: x - ex, maxX: x + ex, minY: y - 0.3, maxY: y + h, minZ: z - ez, maxZ: z + ez, kind: 'prop', ref: p };
+    G.colliders.push(p.col); G.props.push(p);
+    return true;
+  };
+  const makeCar = (x, z, rot) => {
+    const g = new THREE.Group(), body = lam(carCols[Math.floor(R() * carCols.length)]);
+    const mk = (geo, m, px, py, pz) => { const o = new THREE.Mesh(geo, m); o.position.set(px, py, pz); g.add(o); return o; };
+    mk(new THREE.BoxGeometry(1.8, 0.7, 4.2), body, 0, 0.75, 0);                 // body
+    mk(new THREE.BoxGeometry(1.6, 0.6, 2.1), body, 0, 1.4, -0.25);              // cabin
+    mk(new THREE.BoxGeometry(1.62, 0.46, 1.7), glass, 0, 1.42, -0.25);           // windows
+    mk(new THREE.BoxGeometry(1.84, 0.18, 4.3), dark, 0, 0.42, 0);                // skirt
+    mk(new THREE.BoxGeometry(1.7, 0.12, 0.1), chrome, 0, 0.62, 2.12);            // bumper
+    for (const sx of [-0.6, 0.6]) { mk(new THREE.BoxGeometry(0.3, 0.14, 0.05), lightM, sx, 0.86, 2.11); mk(new THREE.BoxGeometry(0.3, 0.14, 0.05), tailM, sx, 0.86, -2.11); }
+    for (const [wx, wz] of [[-0.86, 1.35], [0.86, 1.35], [-0.86, -1.35], [0.86, -1.35]]) mk(wheelGeo, dark, wx, 0.36, wz);
+    return addProp(g, x, z, rot, 0.95, 2.15, 1.75, 'metal', 300, 2.6);
+  };
+  const ccols = [0xb4472e, 0x2f6a9a, 0x3c8a4a, 0xd19a2a, 0x7a7a80];
+  const makeContainer = (x, z, rot, stackY = 0) => {
+    const g = new THREE.Group(), m = lam(ccols[Math.floor(R() * ccols.length)]);
+    const shell = new THREE.Mesh(new THREE.BoxGeometry(2.45, 2.6, 6.1), m); shell.position.y = 1.3 + stackY; g.add(shell);
+    // corrugation ribs
+    if (!q.potato) for (let i = -2.8; i <= 2.8; i += 0.35) for (const s of [-1, 1]) { const rib = new THREE.Mesh(new THREE.BoxGeometry(0.06, 2.4, 0.12), m); rib.position.set(s * 1.24, 1.3 + stackY, i); g.add(rib); }
+    const end = new THREE.Mesh(new THREE.BoxGeometry(2.3, 2.45, 0.08), dark); end.position.set(0, 1.3 + stackY, 3.06); g.add(end);
+    return addProp(g, x, z, rot, 1.25, 3.05, 2.6 + stackY, 'metal', 600, 3.4);
+  };
+  // cars parked along roads and near houses
+  let made = 0;
+  const maxCars = q.potato ? 12 : 26;
+  for (const line of G.roads || []) {
+    for (let k = 4; k < line.length - 4 && made < maxCars; k += 9 + Math.floor(R() * 14)) {
+      const p = line[k], pn = line[k + 1], yaw = Math.atan2(pn.x - p.x, pn.z - p.z);
+      const side = R() < 0.5 ? -1 : 1, x = p.x + Math.cos(yaw) * side * 4.4, z = p.z - Math.sin(yaw) * side * 4.4;
+      if (R() < 0.55 && free(x, z, 2.6) && makeCar(x, z, yaw + (R() - 0.5) * 0.3)) made++;
+    }
+  }
+  for (const b of G.buildings) if ((b.type === 'house' || b.type === 'brick') && R() < (q.potato ? 0.2 : 0.45)) {
+    const p = b.front.clone().add(new V3((R() - 0.5) * 6, 0, (R() - 0.5) * 6));
+    if (free(p.x, p.z, 2.6)) makeCar(p.x, p.z, R() * 6.28);
+  }
+  // container yards at the docks, warehouses and quarries
+  for (const P of POIS) {
+    if (P.style !== 'warehouse' && P.style !== 'quarry') continue;
+    let n = 0;
+    for (let t = 0; t < 40 && n < 7; t++) {
+      const a = R() * 6.28, r = P.r * (0.4 + R() * 0.7), x = P.x + Math.cos(a) * r, z = P.z + Math.sin(a) * r;
+      if (!free(x, z, 3.6)) continue;
+      const rot = R() < 0.5 ? 0 : Math.PI / 2;
+      if (!makeContainer(x, z, rot)) continue;
+      n++;
+      if (R() < 0.35) makeContainer(x, z, rot, 2.6); // stacked (the stack shares the footprint)
+    }
+  }
+}
+export function destroyProp(p) {
+  if (!p.alive) return;
+  p.alive = false; p.mesh.visible = false; p.col.dead = true;
+  const i = G.colliders.indexOf(p.col); if (i >= 0) G.colliders.splice(i, 1);
+}
+export function resetProps() {
+  for (const p of G.props) if (!p.alive) { p.alive = true; p.hp = p.maxHp; p.mesh.visible = true; p.col.dead = false; G.colliders.push(p.col); }
+}
+
 // ---------------------------------------------------------------- chests
 function buildChests(scene) {
   const R = rng(31);
   const spots = [];
-  for (const b of G.buildings) { if (R() < 0.75) spots.push(b.side.clone()); }
+  for (const b of G.buildings) {
+    if (R() < 0.85 && b.spots.length) spots.push(b.spots[Math.floor(R() * b.spots.length)].clone());   // inside
+    if (b.storeys > 1 && R() < 0.5) { const up = b.spots.filter(p => p.y > b.y + 1); if (up.length) spots.push(up[Math.floor(R() * up.length)].clone()); }
+  }
+  spots.forEach(p => (p.inside = true));
   let tries = 0;
   while (spots.length < G.buildings.length + 14 && tries++ < 500) {
     const x = (R() * 2 - 1) * 340, z = (R() * 2 - 1) * 340;
@@ -606,7 +1053,7 @@ function buildChests(scene) {
   const bandMat = new THREE.MeshStandardMaterial({ color: 0xffc845, emissive: 0x8a5a00, emissiveIntensity: 0.9, metalness: 0.6, roughness: 0.35 });
   const glow = glowTexture();
   G.chests = spots.map((p, i) => {
-    const y = terrainHeight(p.x, p.z);
+    const y = p.inside ? p.y : terrainHeight(p.x, p.z);
     const g = new THREE.Group();
     const body = new THREE.Mesh(bodyGeo, bodyMat); body.position.y = 0.3; g.add(body);
     const band = new THREE.Mesh(bandGeo, bandMat); band.position.y = 0.5; g.add(band);
@@ -647,6 +1094,10 @@ function buildMapImage() {
   // forests
   g.fillStyle = 'rgba(30,70,35,0.55)';
   for (const t of G.trees) { const i = (t.x + WORLD.half) / WORLD.size * N, j = (t.z + WORLD.half) / WORLD.size * N; g.fillRect(i - 1, j - 1, 2.5, 2.5); }
+  g.strokeStyle = 'rgba(150,120,80,0.9)'; g.lineWidth = 2.2; g.lineCap = 'round';
+  for (const line of G.roads || []) { g.beginPath(); line.forEach((p, k) => { const i = (p.x + WORLD.half) / WORLD.size * N, j = (p.z + WORLD.half) / WORLD.size * N; k ? g.lineTo(i, j) : g.moveTo(i, j); }); g.stroke(); }
+  g.fillStyle = 'rgba(80,80,90,0.9)';
+  for (const p of G.props || []) { const i = (p.x + WORLD.half) / WORLD.size * N, j = (p.z + WORLD.half) / WORLD.size * N; g.fillRect(i - 1, j - 1, 2, 2); }
   g.fillStyle = 'rgba(40,40,46,0.9)';
   for (const b of G.buildings) {
     const i = (b.x - b.W / 2 + WORLD.half) / WORLD.size * N, j = (b.z - b.D / 2 + WORLD.half) / WORLD.size * N;
@@ -661,12 +1112,50 @@ export function buildWorld(scene, q, rockGltf) {
   buildTerrain(scene, q);
   buildSky(scene, q);
   buildWater(scene);
+  buildRoads(scene, q);
   buildTrees(scene, q);
-  buildGrass(scene, q);
   buildRocks(scene, q, rockGltf);
   buildBuildings(scene, q);
+  buildProps(scene, q);
+  buildGrass(scene, q);
   buildChests(scene);
   buildMapImage();
+  buildGrid();
+}
+
+// ---------------------------------------------------------------- collider grid
+// Colliders are bucketed into 12 m cells (padded by half a metre) so point and ray queries only test nearby boxes.
+const GS = 12, GN = Math.ceil(WORLD.size / GS);
+let CGRID = null, stamp = 1;
+const cellOf = (v) => clamp(Math.floor((v + WORLD.half) / GS), 0, GN - 1);
+export function gridAdd(c) {
+  if (!CGRID) return;
+  for (let i = cellOf(c.minX - 0.5); i <= cellOf(c.maxX + 0.5); i++) for (let j = cellOf(c.minZ - 0.5); j <= cellOf(c.maxZ + 0.5); j++) CGRID[j * GN + i].push(c);
+}
+export function gridRemove(c) {
+  if (!CGRID) return;
+  for (let i = cellOf(c.minX - 0.5); i <= cellOf(c.maxX + 0.5); i++) for (let j = cellOf(c.minZ - 0.5); j <= cellOf(c.maxZ + 0.5); j++) {
+    const a = CGRID[j * GN + i], k = a.indexOf(c); if (k >= 0) a.splice(k, 1);
+  }
+}
+function buildGrid() {
+  CGRID = Array.from({ length: GN * GN }, () => []);
+  for (const c of G.colliders) gridAdd(c);
+}
+const cellAt = (x, z) => CGRID ? CGRID[cellOf(z) * GN + cellOf(x)] : G.colliders;
+// walk the grid cells a ray passes through, in order (2D DDA); visit(cell, tEnter) returns false to stop
+function rayCells(o, d, maxT, visit) {
+  let i = cellOf(o.x), j = cellOf(o.z);
+  const si = d.x > 0 ? 1 : -1, sj = d.z > 0 ? 1 : -1;
+  const bx = (i + (d.x > 0 ? 1 : 0)) * GS - WORLD.half, bz = (j + (d.z > 0 ? 1 : 0)) * GS - WORLD.half;
+  let tx = Math.abs(d.x) > 1e-9 ? (bx - o.x) / d.x : Infinity, tz = Math.abs(d.z) > 1e-9 ? (bz - o.z) / d.z : Infinity;
+  const dx = Math.abs(d.x) > 1e-9 ? GS / Math.abs(d.x) : Infinity, dz = Math.abs(d.z) > 1e-9 ? GS / Math.abs(d.z) : Infinity;
+  let t = 0;
+  for (let n = 0; n < 4 * GN && t <= maxT; n++) {
+    if (visit(CGRID[j * GN + i], t) === false) return;
+    if (tx < tz) { t = tx; tx += dx; i += si; } else { t = tz; tz += dz; j += sj; }
+    if (i < 0 || j < 0 || i >= GN || j >= GN) return;
+  }
 }
 
 // ---------------------------------------------------------------- queries
@@ -674,7 +1163,7 @@ export function buildWorld(scene, q, rockGltf) {
 export function groundHeight(x, z, feetY, step = 0.6) {
   let g = terrainHeight(x, z);
   const lim = feetY + step;
-  for (const c of G.colliders) {
+  for (const c of cellAt(x, z)) {
     if (c.dead) continue;
     if (x > c.minX - 0.15 && x < c.maxX + 0.15 && z > c.minZ - 0.15 && z < c.maxZ + 0.15 && c.maxY <= lim && c.maxY > g) g = c.maxY;
   }
@@ -688,6 +1177,7 @@ export function groundHeight(x, z, feetY, step = 0.6) {
   return g;
 }
 export function rampHeight(r, x, z) {
+  if (r.cone) return r.y0 + CONE_H * (1 - Math.max(Math.abs(x - r.cx), Math.abs(z - r.cz)) / (CELL / 2));
   const t = clamp(((x - r.cx) * r.dx + (z - r.cz) * r.dz) / CELL + 0.5, 0, 1);
   return r.y0 + t * LEVEL_H;
 }
@@ -696,7 +1186,7 @@ export function rampHeight(r, x, z) {
 const _tl = [];
 export function resolveCollisions(pos, rad, height = 1.8) {
   const y = pos.y;
-  for (const c of G.colliders) {
+  for (const c of cellAt(pos.x, pos.z)) {
     if (c.dead) continue;
     if (c.maxY <= y + 0.55 || c.minY >= y + height) continue;
     const cx = clamp(pos.x, c.minX, c.maxX), cz = clamp(pos.z, c.minZ, c.maxZ);
@@ -723,14 +1213,17 @@ export function resolveCollisions(pos, rad, height = 1.8) {
 }
 
 // ---------------------------------------------------------------- raycast
+function slabT(oo, dd, mn, mx, r) {
+  if (Math.abs(dd) < 1e-9) return oo >= mn && oo <= mx;
+  let t1 = (mn - oo) / dd, t2 = (mx - oo) / dd; if (t1 > t2) { const k = t1; t1 = t2; t2 = k; }
+  if (t1 > r[0]) r[0] = t1; if (t2 < r[1]) r[1] = t2;
+  return r[0] <= r[1];
+}
+const _r = [0, 0];
 function rayAABB(o, d, c, maxT) {
-  let tmin = 0, tmax = maxT;
-  for (const [oo, dd, mn, mx] of [[o.x, d.x, c.minX, c.maxX], [o.y, d.y, c.minY, c.maxY], [o.z, d.z, c.minZ, c.maxZ]]) {
-    if (Math.abs(dd) < 1e-9) { if (oo < mn || oo > mx) return null; continue; }
-    let t1 = (mn - oo) / dd, t2 = (mx - oo) / dd; if (t1 > t2) [t1, t2] = [t2, t1];
-    tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2); if (tmin > tmax) return null;
-  }
-  return tmin;
+  _r[0] = 0; _r[1] = maxT;
+  if (!slabT(o.x, d.x, c.minX, c.maxX, _r) || !slabT(o.z, d.z, c.minZ, c.maxZ, _r) || !slabT(o.y, d.y, c.minY, c.maxY, _r)) return null;
+  return _r[0];
 }
 function rayTerrain(o, d, maxT) {
   const step = 1.5; let prev = 0;
@@ -767,19 +1260,40 @@ function rayCapsule(o, d, px, y0, y1, pz, rad, maxT) {
 export function raycast(o, d, maxDist, chars = [], opts = {}) {
   let best = { dist: maxDist, type: 'none', ref: null };
   const td = rayTerrain(o, d, maxDist); if (td < best.dist) best = { dist: td, type: 'terrain' };
-  for (const c of G.colliders) {
+  if (CGRID) {
+    const s = ++stamp;
+    rayCells(o, d, best.dist, (cell, tEnter) => {
+      if (tEnter > best.dist) return false;
+      for (const c of cell) {
+        if (c.dead || c._s === s) continue; c._s = s;
+        const t = rayAABB(o, d, c, best.dist); if (t !== null && t < best.dist) best = { dist: t, type: c.kind, ref: c.ref || c };
+      }
+    });
+  } else for (const c of G.colliders) {
     if (c.dead) continue;
     const t = rayAABB(o, d, c, best.dist); if (t !== null && t < best.dist) best = { dist: t, type: c.kind, ref: c.ref || c };
   }
   for (const r of G.ramps) {
     if (r.dead) continue;
+    if (r.cone) { // march through the cone's bounding box until the ray dips under the pyramid surface
+      const box = { minX: r.minX, maxX: r.maxX, minY: r.y0, maxY: r.y0 + CONE_H, minZ: r.minZ, maxZ: r.maxZ };
+      const t0 = rayAABB(o, d, box, best.dist);
+      if (t0 === null) continue;
+      for (let k = 0; k <= 24; k++) {
+        const t = t0 + k * 0.12; if (t >= best.dist) break;
+        const x = o.x + d.x * t, y = o.y + d.y * t, z = o.z + d.z * t;
+        if (x < r.minX || x > r.maxX || z < r.minZ || z > r.maxZ) continue;
+        if (y <= rampHeight(r, x, z) + 0.05) { best = { dist: t, type: 'piece', ref: r.piece }; break; }
+      }
+      continue;
+    }
     const k = LEVEL_H / CELL;
     const denom = d.y - k * (d.x * r.dx + d.z * r.dz);
     if (Math.abs(denom) < 1e-6) continue;
     const t = (r.y0 + k * ((o.x - r.cx) * r.dx + (o.z - r.cz) * r.dz + CELL / 2) - o.y) / denom;
     if (t < 0 || t >= best.dist) continue;
     const x = o.x + d.x * t, z = o.z + d.z * t;
-    if (x >= r.minX && x <= r.maxX && z >= r.minZ && z <= r.maxZ) best = { dist: t, type: 'piece', ref: r.piece };
+    if (x >= r.minX && x <= r.maxX && z >= r.minZ && z <= r.maxZ) best = r.piece ? { dist: t, type: 'piece', ref: r.piece } : { dist: t, type: 'building', ref: r.building };
   }
   if (!opts.noTrees) {
     for (const t of G.trees) {
